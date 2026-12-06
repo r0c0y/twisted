@@ -761,7 +761,9 @@ StrictModes no
                 socket.create_connection(("127.0.0.1", port), 0.2).close()
                 return port
             except OSError:
-                if process.poll() is not None or time.monotonic() > deadline:
+                failed = process.poll() is not None or time.monotonic() > deadline
+                # Only when sshd stops after its configuration check passed.
+                if failed:  # pragma: no cover
                     raise SkipTest(f"sshd did not start: {log.getContent().decode()}")
                 time.sleep(0.05)
 
