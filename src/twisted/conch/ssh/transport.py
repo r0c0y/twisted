@@ -1865,6 +1865,10 @@ class SSHClientTransport(SSHTransportBase):
 
     @ivar instance: the SSHService object we are requesting.
 
+    @ivar _mlkemPriv: our ML-KEM-768 private key, for a PQ/T Hybrid exchange.
+
+    @ivar _cInit: the C_INIT we sent, for a PQ/T Hybrid exchange.
+
     @ivar _dhMinimalGroupSize: Minimal acceptable group size advertised by the
         client in MSG_KEX_DH_GEX_REQUEST.
     @type _dhMinimalGroupSize: int
@@ -1879,13 +1883,6 @@ class SSHClientTransport(SSHTransportBase):
     """
 
     isClient = True
-
-    # FIXME https://github.com/twisted/twisted/issues/12624
-    # The client does not yet implement PQ/T Hybrid key exchange, so filter
-    # those algorithms out to prevent negotiating an unsupported method.
-    supportedKeyExchanges = [
-        kex for kex in _kex.getSupportedKeyExchanges() if not _kex.isPQHybrid(kex)
-    ]
 
     # Recommended minimal and maximal values from RFC 4419, 3.
     _dhMinimalGroupSize = 1024
@@ -1912,6 +1909,9 @@ class SSHClientTransport(SSHTransportBase):
         If the agreed-upon exchange is ECDH, generate a key pair for the
         corresponding curve and send the public key.
 
+        If it is a PQ/T Hybrid exchange, generate an ML-KEM and an X25519 key
+        pair and send C_INIT, their public keys.
+
         If the agreed-upon exchange has a fixed prime/generator group,
         generate a public key and send it in a MSG_KEXDH_INIT message.
         Otherwise, ask for a 2048 bit group with a MSG_KEX_DH_GEX_REQUEST
@@ -1931,6 +1931,18 @@ class SSHClientTransport(SSHTransportBase):
             self.sendPacket(
                 MSG_KEX_DH_GEX_REQUEST_OLD, NS(self._encodeECPublicKey(self.ecPub))
             )
+        elif _kex.isPQHybrid(self.kexAlg):
+            self.ecPriv = x25519.X25519PrivateKey.generate()
+            self._mlkemPriv = mlkem.MLKEM768PrivateKey.generate()
+            c_pk1 = self.ecPriv.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+            c_pk2 = self._mlkemPriv.public_key().public_bytes(
+                serialization.Encoding.Raw, serialization.PublicFormat.Raw
+            )
+            self._cInit = c_pk2 + c_pk1
+            # SSH_MSG_KEX_HYBRID_INIT has the same number.
+            self.sendPacket(MSG_KEX_DH_GEX_REQUEST_OLD, NS(self._cInit))
         elif _kex.isFixedGroup(self.kexAlg):
             # We agreed on a fixed group key exchange algorithm.
             self.g, self.p = _kex.getDHGeneratorAndPrime(self.kexAlg)
@@ -2017,6 +2029,85 @@ class SSHClientTransport(SSHTransportBase):
         )
         return d
 
+    def _ssh_KEX_HYBRID_REPLY(self, packet: bytes) -> defer.Deferred[None]:
+        """
+        Called to handle a reply to a PQ/T Hybrid exchange message
+        (SSH_MSG_KEX_HYBRID_INIT), from C{ssh_KEX_DH_GEX_GROUP}.
+
+        Payload::
+            string K_S, server's public host key
+            string S_REPLY (S_CT2 concatenated with S_PK1)
+            string the signature on the exchange hash
+
+        See https://www.ietf.org/archive/id/draft-ietf-sshm-mlkem-hybrid-kex-10.html
+
+        @param packet: The message data.
+
+        @return: A deferred firing when key exchange is complete.
+        """
+
+        def _continue_KEX_HYBRID_REPLY(
+            ignored: object, hostKey: bytes, sReply: bytes, signature: bytes
+        ) -> None:
+            kex = _kex.getPQHybridKex(self.kexAlg)
+            if len(sReply) != kex.s_ct2_length + kex.s_pk1_length:
+                self.sendDisconnect(
+                    DISCONNECT_KEY_EXCHANGE_FAILED, b"Invalid S_REPLY length"
+                )
+                return
+            s_ct2 = sReply[: kex.s_ct2_length]
+            s_pk1 = sReply[kex.s_ct2_length :]
+
+            # K_CL, the X25519 shared secret
+            peerKey = x25519.X25519PublicKey.from_public_bytes(s_pk1)
+            try:
+                traditionalExchange = self.ecPriv.exchange(peerKey)
+            except ValueError:
+                self.sendDisconnect(
+                    DISCONNECT_KEY_EXCHANGE_FAILED, b"Invalid peer X25519 public key"
+                )
+                return
+
+            # K_PQ, the ML-KEM shared secret. A wrong ciphertext of the right
+            # length gives a different secret, so the signature check fails.
+            primitiveSharedSecret = self._mlkemPriv.decapsulate(s_ct2)
+
+            hashProcessor = kex.hashProcessor
+            # K = HASH(K_PQ || K_CL), encoded as a string, not an mpint.
+            sharedSecret = NS(
+                hashProcessor(primitiveSharedSecret + traditionalExchange).digest()
+            )
+
+            h = hashProcessor()
+            h.update(NS(self.ourVersionString))
+            h.update(NS(self.otherVersionString))
+            h.update(NS(self.ourKexInitPayload))
+            h.update(NS(self.otherKexInitPayload))
+            h.update(NS(hostKey))
+            h.update(NS(self._cInit))
+            h.update(NS(sReply))
+            h.update(sharedSecret)
+            exchangeHash = h.digest()
+
+            if not keys.Key.fromString(hostKey).verify(signature, exchangeHash):
+                self.sendDisconnect(DISCONNECT_KEY_EXCHANGE_FAILED, b"bad signature")
+            else:
+                self._keySetup(sharedSecret, exchangeHash)
+
+        hostKey, sReply, signature, packet = getNS(packet, 3)
+        fingerprint = b":".join(
+            [binascii.hexlify(ch) for ch in iterbytes(md5(hostKey).digest())]
+        )
+        d: defer.Deferred[None] = self.verifyHostKey(hostKey, fingerprint)
+        d.addCallback(_continue_KEX_HYBRID_REPLY, hostKey, sReply, signature)
+        d.addErrback(
+            lambda unused: self.sendDisconnect(
+                DISCONNECT_HOST_KEY_NOT_VERIFIABLE,
+                f"bad host key [hybrid] {unused}".encode(),
+            )
+        )
+        return d
+
     def _ssh_KEXDH_REPLY(self, packet):
         """
         Called to handle a reply to a non-group key exchange message
@@ -2074,6 +2165,8 @@ class SSHClientTransport(SSHTransportBase):
             return self._ssh_KEXDH_REPLY(packet)
         elif _kex.isEllipticCurve(self.kexAlg):
             return self._ssh_KEX_ECDH_REPLY(packet)
+        elif _kex.isPQHybrid(self.kexAlg):
+            return self._ssh_KEX_HYBRID_REPLY(packet)
         else:
             self.p, rest = getMP(packet)
             self.g, rest = getMP(rest)
@@ -2336,9 +2429,9 @@ MSG_KEX_DH_GEX_GROUP = 31
 MSG_KEX_DH_GEX_INIT = 32
 MSG_KEX_DH_GEX_REPLY = 33
 
-# FIXME: https://github.com/twisted/twisted/issues/12624
-# When defining the client-side INIT value the server fails.
-# Here as a warning when working on the client-side implementation.
+# SSH_MSG_KEX_HYBRID_INIT is 30, so the client sends it as
+# MSG_KEX_DH_GEX_REQUEST_OLD. Defining it here would break the server, which
+# finds its handler by the name of the number.
 # MSG_KEX_HYBRID_INIT = 30
 # Uses a non standard name to work around the way messages are generated.
 # We should refactor the way messages are generated.

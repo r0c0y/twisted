@@ -3,10 +3,12 @@
 # See LICENSE for details.
 from __future__ import annotations
 
+import getpass
 import os
 import socket
 import subprocess
 import sys
+import time
 from itertools import count
 from typing import Any
 from unittest import skipIf
@@ -15,7 +17,12 @@ from zope.interface import implementer
 
 from twisted.conch.error import ConchError
 from twisted.conch.ssh._kex import cryptographyHasMLKEM
-from twisted.conch.test.keydata import privateRSA_openssh, publicRSA_openssh
+from twisted.conch.test.keydata import (
+    privateEd25519_openssh_new,
+    privateRSA_openssh,
+    publicEd25519_openssh,
+    publicRSA_openssh,
+)
 from twisted.conch.test.test_ssh import ConchTestRealm
 from twisted.cred import portal
 from twisted.internet import protocol, reactor
@@ -42,7 +49,11 @@ cryptography = requireModule("cryptography")
 
 if cryptography:
     from twisted.conch.avatar import ConchUser
+    from twisted.conch.client.knownhosts import KnownHostsFile
+    from twisted.conch.endpoints import SSHCommandClientEndpoint
+    from twisted.conch.ssh.keys import Key
     from twisted.conch.ssh.session import ISession, SSHSession, wrapProtocol
+    from twisted.conch.ssh.transport import SSHClientTransport
 else:
     from twisted.conch.interfaces import ISession
 
@@ -671,6 +682,128 @@ class OpenSSHKeyExchangeTests(ConchServerSetupMixin, OpenSSHClientMixin, TestCas
         self.assertRaises(
             SkipTest, self.assertExecuteWithKexAlgorithm, "unsupported-algorithm"
         )
+
+
+class _Output(protocol.Protocol):
+    """
+    Collect what a command writes, and fire C{done} with it when it ends.
+    """
+
+    def connectionMade(self):
+        self.output = b""
+        self.done = Deferred()
+
+    def dataReceived(self, data):
+        self.output += data
+
+    def connectionLost(self, reason):
+        self.done.callback(self.output)
+
+
+_sshdPath = which("sshd") or [p for p in ["/usr/sbin/sshd"] if os.access(p, os.X_OK)]
+
+
+@skipIf(not cryptography, "can't run without cryptography")
+@skipIf(not _sshdPath, "sshd not found")
+class OpenSSHServerKeyExchangeTests(TestCase):
+    """
+    Tests L{SSHClientTransport}'s key exchange algorithm compatibility with
+    an OpenSSH server.
+    """
+
+    def startOpenSSHServer(self, keyExchangeAlgo):
+        """
+        Start an OpenSSH server, as this user, that only accepts
+        C{keyExchangeAlgo}, and stop it when the test ends.
+
+        @return: The port it listens on.
+        """
+        base = FilePath(self.mktemp())
+        base.makedirs()
+        hostKey = base.child("host_key")
+        # OpenSSH reads a key file only when it ends with a newline.
+        hostKey.setContent(privateEd25519_openssh_new + b"\n")
+        hostKey.chmod(0o600)
+        base.child("authorized_keys").setContent(publicEd25519_openssh + b"\n")
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+        config = base.child("sshd_config")
+        config.setContent(
+            f"""\
+ListenAddress 127.0.0.1:{port}
+HostKey {hostKey.path}
+PidFile {base.child("sshd.pid").path}
+AuthorizedKeysFile {base.child("authorized_keys").path}
+KexAlgorithms {keyExchangeAlgo}
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+UsePAM no
+StrictModes no
+""".encode()
+        )
+        check = subprocess.run(
+            [_sshdPath[0], "-t", "-f", config.path], capture_output=True
+        )
+        if check.returncode:
+            raise SkipTest(f"sshd can't run this test: {check.stderr.decode()}")
+
+        log = base.child("sshd.log")
+        with log.open("w") as stderr:
+            process = subprocess.Popen(
+                [_sshdPath[0], "-D", "-e", "-f", config.path], stderr=stderr
+            )
+        self.addCleanup(process.wait)
+        self.addCleanup(process.terminate)
+        deadline = time.monotonic() + 10
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.2).close()
+                return port
+            except OSError:
+                if process.poll() is not None or time.monotonic() > deadline:
+                    raise SkipTest(f"sshd did not start: {log.getContent().decode()}")
+                time.sleep(0.05)
+
+    def assertKeyExchangeWithOpenSSHServer(self, keyExchangeAlgo):
+        """
+        Run a command on an OpenSSH server, with C{keyExchangeAlgo} as the
+        only key exchange both sides offer.
+        """
+        port = self.startOpenSSHServer(keyExchangeAlgo)
+        self.patch(
+            SSHClientTransport, "supportedKeyExchanges", [keyExchangeAlgo.encode()]
+        )
+        knownHosts = FilePath(self.mktemp())
+        knownHosts.setContent(b"127.0.0.1 " + publicEd25519_openssh + b"\n")
+        endpoint = SSHCommandClientEndpoint.newConnection(
+            reactor,
+            b"echo hello",
+            getpass.getuser().encode(),
+            b"127.0.0.1",
+            port,
+            keys=[Key.fromString(privateEd25519_openssh_new)],
+            knownHosts=KnownHostsFile.fromPath(knownHosts),
+        )
+        d = endpoint.connect(protocol.Factory.forProtocol(_Output))
+        d.addCallback(lambda output: output.done)
+        d.addCallback(self.assertEqual, b"hello\n")
+        return d
+
+    def test_CURVE25519_SHA256(self):
+        """
+        The curve25519-sha256 key exchange algorithm is compatible with an
+        OpenSSH server.
+        """
+        return self.assertKeyExchangeWithOpenSSHServer("curve25519-sha256")
+
+    @skipIf(not cryptographyHasMLKEM, "mlkem not supported by cryptography")
+    def test_MLKEM768X25519_SHA256(self):
+        """
+        The mlkem768x25519-sha256 key exchange algorithm is compatible with an
+        OpenSSH server.
+        """
+        return self.assertKeyExchangeWithOpenSSHServer("mlkem768x25519-sha256")
 
 
 class OpenSSHClientForwardingTests(ForwardingMixin, OpenSSHClientMixin, TestCase):

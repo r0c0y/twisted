@@ -19,13 +19,24 @@ if TYPE_CHECKING:
     # NB: Not a real attribute at runtime.
     from hashlib import _Hash
 
-try:
-    import cryptography.hazmat.primitives.hpke  # noqa: F401
-except ImportError:
-    # Most probably we have cryptography older than 48.0
-    cryptographyHasMLKEM = False
-else:
-    cryptographyHasMLKEM = True
+
+def _hasMLKEM() -> bool:
+    """
+    Whether cryptography and its backend can do ML-KEM.
+
+    cryptography 47.0 has the API, but only its AWS-LC and BoringSSL builds
+    implement it; OpenSSL builds need cryptography 48.0 and OpenSSL 3.5.
+    """
+    try:
+        from cryptography.hazmat.primitives.asymmetric import mlkem  # noqa: F401
+    except ImportError:
+        return False
+    from cryptography.hazmat.backends import default_backend
+
+    return bool(default_backend().mlkem_supported())
+
+
+cryptographyHasMLKEM = _hasMLKEM()
 
 
 class _HashFactory(Protocol):
@@ -88,6 +99,12 @@ class _IPQHybridKexAlgorithm(_IKexAlgorithm):
     c_pk2_length = Attribute(
         "An L{int} giving the PQ component public key length in bytes."
     )
+    s_pk1_length = Attribute(
+        "An L{int} giving the server's classical component public key length in bytes."
+    )
+    s_ct2_length = Attribute(
+        "An L{int} giving the server's PQ component ciphertext length in bytes."
+    )
 
 
 class _IGroupExchangeKexAlgorithm(_IKexAlgorithm):
@@ -110,6 +127,8 @@ class _MLKEM768X25519SHA256:
     hashProcessor = sha256
     c_pk1_length = 32
     c_pk2_length = 1184
+    s_pk1_length = 32
+    s_ct2_length = 1088
 
 
 @implementer(_IEllipticCurveExchangeKexAlgorithm)

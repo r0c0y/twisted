@@ -75,7 +75,10 @@ def skipWithoutX25519(f):
 
 if _kex.cryptographyHasMLKEM:
     from cryptography.hazmat.primitives.asymmetric import x25519
-    from cryptography.hazmat.primitives.asymmetric.mlkem import MLKEM768PrivateKey
+    from cryptography.hazmat.primitives.asymmetric.mlkem import (
+        MLKEM768PrivateKey,
+        MLKEM768PublicKey,
+    )
 
 
 def skipWithoutMLKEM(f: ITestCaseVar) -> ITestCaseVar:
@@ -2944,6 +2947,163 @@ class ClientSSHTransportCurve25519SHA256Tests(
     """
     curve25519-sha256 tests for SSHClientTransport.
     """
+
+
+@skipWithoutMLKEM
+class ClientSSHTransportMLKEM768X25519Tests(
+    ClientSSHTransportBaseCase, MLKEM768X25519SHA256Mixin, TransportTestCase
+):
+    """
+    mlkem768x25519-sha256 tests for SSHClientTransport.
+    """
+
+    def test_preferred(self) -> None:
+        """
+        SSHClientTransport offers mlkem768x25519-sha256 first.
+        """
+        self.assertEqual(
+            transport.SSHClientTransport.supportedKeyExchanges[0], self.kexAlgorithm
+        )
+
+    def test_KEXINIT(self) -> None:
+        """
+        KEXINIT agreeing on mlkem768x25519-sha256 results in
+        SSH_MSG_KEX_HYBRID_INIT carrying C_INIT, the client's ML-KEM-768
+        public key followed by its X25519 public key.
+        """
+        self.proto.supportedKeyExchanges = [self.kexAlgorithm]
+        self.proto.dataReceived(self.transport.value())
+
+        c_pk2 = self.proto._mlkemPriv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        c_pk1 = self.proto.ecPriv.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        self.assertEqual(len(c_pk2 + c_pk1), 1184 + 32)
+        self.assertEqual(
+            self.packets,
+            [(transport.MSG_KEX_DH_GEX_REQUEST_OLD, common.NS(c_pk2 + c_pk1))],
+        )
+
+    def begin_KEX_HYBRID_REPLY(self):
+        """
+        Start an exchange and play the server: encapsulate to the client's
+        ML-KEM key, make an X25519 key, and sign the exchange hash.
+
+        @return: The exchange hash, its signature, the host key blob and
+            S_REPLY.
+        """
+        self.test_KEXINIT()
+        cInit, _ = common.getNS(self.packets[0][1])
+        privKey = MockFactory().getPrivateKeys()[b"ssh-rsa"]
+        pubKey = MockFactory().getPublicKeys()[b"ssh-rsa"]
+
+        k_pq, s_ct2 = MLKEM768PublicKey.from_public_bytes(cInit[:1184]).encapsulate()
+        serverKey = x25519.X25519PrivateKey.generate()
+        k_cl = serverKey.exchange(
+            x25519.X25519PublicKey.from_public_bytes(cInit[1184:])
+        )
+        s_pk1 = serverKey.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        sReply = s_ct2 + s_pk1
+
+        h = self.hashProcessor()
+        h.update(common.NS(self.proto.ourVersionString))
+        h.update(common.NS(self.proto.otherVersionString))
+        h.update(common.NS(self.proto.ourKexInitPayload))
+        h.update(common.NS(self.proto.otherKexInitPayload))
+        h.update(common.NS(pubKey.blob()))
+        h.update(common.NS(cInit))
+        h.update(common.NS(sReply))
+        h.update(common.NS(self.hashProcessor(k_pq + k_cl).digest()))
+        exchangeHash = h.digest()
+
+        return exchangeHash, privKey.sign(exchangeHash), pubKey.blob(), sReply
+
+    def test_KEX_HYBRID_REPLY(self):
+        """
+        SSH_MSG_KEX_HYBRID_REPLY with a valid signature completes the key
+        exchange, with the same exchange hash as the server's, so the same
+        shared secret, encoded as a string.
+        """
+        exchangeHash, signature, hostKey, sReply = self.begin_KEX_HYBRID_REPLY()
+
+        d = self.proto.ssh_KEX_DH_GEX_GROUP(
+            common.NS(hostKey) + common.NS(sReply) + common.NS(signature)
+        )
+
+        def check(result):
+            self.assertTrue(self.calledVerifyHostKey)
+            self.assertEqual(self.proto.sessionID, exchangeHash)
+
+        return d.addCallback(check)
+
+    def test_disconnectKEX_HYBRID_REPLYBadSignature(self):
+        """
+        SSHClientTransport disconnects if the signature is bad.
+        """
+        exchangeHash, signature, hostKey, sReply = self.begin_KEX_HYBRID_REPLY()
+
+        d = self.proto.ssh_KEX_DH_GEX_GROUP(
+            common.NS(hostKey) + common.NS(sReply) + common.NS(b"bad signature")
+        )
+        return d.addCallback(
+            lambda _: self.checkDisconnected(
+                transport.DISCONNECT_KEY_EXCHANGE_FAILED, description=b"bad signature"
+            )
+        )
+
+    def test_disconnectKEX_HYBRID_REPLYBadLength(self):
+        """
+        SSHClientTransport disconnects if S_REPLY is not 1120 bytes
+        (a 1088 byte ML-KEM ciphertext and a 32 byte X25519 public key).
+        """
+        exchangeHash, signature, hostKey, sReply = self.begin_KEX_HYBRID_REPLY()
+
+        d = self.proto.ssh_KEX_DH_GEX_GROUP(
+            common.NS(hostKey) + common.NS(sReply[:-1]) + common.NS(signature)
+        )
+        return d.addCallback(
+            lambda _: self.checkDisconnected(
+                transport.DISCONNECT_KEY_EXCHANGE_FAILED,
+                description=b"Invalid S_REPLY length",
+            )
+        )
+
+    def test_disconnectKEX_HYBRID_REPLYInvalidX25519Key(self):
+        """
+        SSHClientTransport disconnects if S_PK1 is an X25519 public key that
+        gives an all-zero shared secret.
+        """
+        exchangeHash, signature, hostKey, sReply = self.begin_KEX_HYBRID_REPLY()
+
+        d = self.proto.ssh_KEX_DH_GEX_GROUP(
+            common.NS(hostKey)
+            + common.NS(sReply[:1088] + b"\x00" * 32)
+            + common.NS(signature)
+        )
+        return d.addCallback(
+            lambda _: self.checkDisconnected(
+                transport.DISCONNECT_KEY_EXCHANGE_FAILED,
+                description=b"Invalid peer X25519 public key",
+            )
+        )
+
+    def test_hasMLKEMNeedsTheBackend(self) -> None:
+        """
+        ML-KEM is not offered when cryptography has the API but its backend
+        cannot use it, as with cryptography 47 built against OpenSSL.
+        """
+        from cryptography.hazmat import backends
+
+        class NoMLKEM:
+            def mlkem_supported(self) -> bool:
+                return False
+
+        self.patch(backends, "default_backend", NoMLKEM)
+        self.assertFalse(_kex._hasMLKEM())
 
 
 class GetMACTests(TestCase):

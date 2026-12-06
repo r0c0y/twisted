@@ -1,0 +1,1 @@
+twisted.conch.ssh no longer advertises mlkem768x25519-sha256 when cryptography has the ML-KEM API but its backend cannot use it, as with cryptography 47 built against OpenSSL.
